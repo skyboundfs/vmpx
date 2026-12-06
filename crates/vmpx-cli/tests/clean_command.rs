@@ -120,6 +120,90 @@ fn clean_preserves_verified_unprotected_pe_and_reparses_disk_output() {
     fs::remove_dir(directory).expect("remove isolated test directory");
 }
 
+/// A DLL whose only export points straight at a VM entry stub in a `.vmp0`
+/// section: `push imm32; call` into a chain that saves the registers and flags,
+/// reserves a VM frame and dispatches indirectly.
+fn export_into_vm_entry_pe64() -> Vec<u8> {
+    let mut data = minimal_pe64();
+    data.resize(0x600, 0);
+    let coff = 0x84;
+    data[coff + 2..coff + 4].copy_from_slice(&2_u16.to_le_bytes());
+    let optional = coff + 20;
+    data[optional + 56..optional + 60].copy_from_slice(&0x3000_u32.to_le_bytes());
+    // Export directory.
+    data[optional + 112..optional + 116].copy_from_slice(&0x1100_u32.to_le_bytes());
+    data[optional + 116..optional + 120].copy_from_slice(&0x100_u32.to_le_bytes());
+    let text = optional + 0xF0;
+    data[text + 8..text + 12].copy_from_slice(&0x200_u32.to_le_bytes());
+    let vmp = text + 40;
+    data[vmp..vmp + 5].copy_from_slice(b".vmp0");
+    data[vmp + 8..vmp + 12].copy_from_slice(&0x200_u32.to_le_bytes());
+    data[vmp + 12..vmp + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+    data[vmp + 16..vmp + 20].copy_from_slice(&0x200_u32.to_le_bytes());
+    data[vmp + 20..vmp + 24].copy_from_slice(&0x400_u32.to_le_bytes());
+    data[vmp + 36..vmp + 40].copy_from_slice(&0x6000_0020_u32.to_le_bytes());
+
+    // .text is mapped at RVA 0x1000 from file offset 0x200.
+    let directory = 0x300;
+    data[directory + 12..directory + 16].copy_from_slice(&0x1180_u32.to_le_bytes());
+    data[directory + 16..directory + 20].copy_from_slice(&1_u32.to_le_bytes());
+    data[directory + 20..directory + 24].copy_from_slice(&1_u32.to_le_bytes());
+    data[directory + 24..directory + 28].copy_from_slice(&1_u32.to_le_bytes());
+    data[directory + 28..directory + 32].copy_from_slice(&0x1140_u32.to_le_bytes());
+    data[directory + 32..directory + 36].copy_from_slice(&0x1150_u32.to_le_bytes());
+    data[directory + 36..directory + 40].copy_from_slice(&0x1160_u32.to_le_bytes());
+    data[0x340..0x344].copy_from_slice(&0x2000_u32.to_le_bytes());
+    data[0x350..0x354].copy_from_slice(&0x1170_u32.to_le_bytes());
+    data[0x360..0x362].copy_from_slice(&0_u16.to_le_bytes());
+    data[0x370..0x37B].copy_from_slice(b"Virtualized");
+    data[0x380..0x38B].copy_from_slice(b"fixture.dll");
+
+    // .vmp0 is mapped at RVA 0x2000 from file offset 0x400.
+    data[0x400..0x40F].fill(0xCC);
+    data[0x400..0x40A].copy_from_slice(&[
+        0x68, 0x78, 0x56, 0x34, 0x12, // push 0x12345678
+        0xE8, 0x06, 0x00, 0x00, 0x00, // call 0x2010
+    ]);
+    data[0x410..0x42A].copy_from_slice(&[
+        0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57, // push rax..rdi
+        0x41, 0x50, 0x41, 0x51, // push r8, r9
+        0x9C, // pushfq
+        0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00, // sub rsp, 0x140
+        0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        0xFF, 0xE0, // jmp rax
+        0xCC,
+    ]);
+    data
+}
+
+#[test]
+fn export_entering_a_vm_stub_directly_is_not_vm_free() {
+    let directory = test_directory("clean-export-vm-entry");
+    fs::create_dir(&directory).expect("create isolated test directory");
+    let input = directory.join("input.xpl");
+    let output = directory.join("output.xpl");
+    let report = directory.join("report.json");
+    fs::write(&input, export_into_vm_entry_pe64()).expect("write synthetic input");
+
+    let _ = run_clean(&input, &output, &report);
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("read clean report"))
+            .expect("valid clean JSON");
+    let exports = json["exports"].as_array().expect("export reports");
+    assert_eq!(exports.len(), 1);
+    let export = &exports[0];
+    assert_eq!(export["name"], "Virtualized");
+    assert_eq!(export["rva"], 0x2000);
+    assert_eq!(export["vm_entries"], serde_json::json!([0x2000]));
+    assert_eq!(export["vm_references"], 1);
+    assert_eq!(export["vm_free"], false);
+
+    let _ = fs::remove_file(output);
+    fs::remove_file(input).expect("remove isolated input");
+    fs::remove_file(report).expect("remove isolated report");
+    fs::remove_dir(directory).expect("remove isolated test directory");
+}
+
 #[test]
 #[ignore = "large controlled VMProtect fixture"]
 fn clean_protected_fixture_reports_blockers_without_writing_output() {
