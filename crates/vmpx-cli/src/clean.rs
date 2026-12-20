@@ -232,13 +232,19 @@ fn export_dependency_report(pe: &PeImage<'_>) -> Vec<CleanExportReport> {
         // Distinct virtualized routines this export can reach. Counting edges
         // instead would report the same routine many times and overstate the work.
         let mut vm_entries: BTreeSet<u32> = BTreeSet::new();
-        let mut vm_references = 0_usize;
         while let Some(start) = queue.pop_front() {
             if !seen.insert(start) {
                 continue;
             }
+            // Only the export's own address can get here: protector targets
+            // found below are never queued. An export that enters a VM stub
+            // directly reaches that routine as surely as one that calls it.
             if is_protector(start) {
-                vm_references += 1;
+                if vmpx_vm::analyze_vm_entry_at(pe, start, vmpx_vm::VmDiscoveryLimits::default())
+                    .is_some_and(|candidate| candidate.confidence >= 60)
+                {
+                    vm_entries.insert(start.0);
+                }
                 continue;
             }
             let Ok(graph) = recover_cfg(
@@ -289,7 +295,7 @@ fn export_dependency_report(pe: &PeImage<'_>) -> Vec<CleanExportReport> {
                 }
             }
         }
-        vm_references = vm_entries.len();
+        let vm_references = vm_entries.len();
         results.push(CleanExportReport {
             name: symbol
                 .name
